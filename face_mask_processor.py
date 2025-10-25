@@ -4,12 +4,13 @@ Face Mask Processor - Comprehensive Image Processing GUI Application
 This application combines image resizing, greyscale conversion, contrast normalization,
 oval masking, and statistical analysis into a single, user-friendly interface.
 
-Author: GitHub Copilot
+Author: Micah Amd
 Date: October 25, 2025
 """
 
 import os
 import csv
+import json
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageDraw, ImageFilter, ImageStat, ImageTk
@@ -18,6 +19,7 @@ from numpy.fft import fft2, ifft2, fftshift, ifftshift
 from pathlib import Path
 import threading
 from datetime import datetime
+import cv2
 
 
 class ImageProcessor:
@@ -83,6 +85,69 @@ class ImageProcessor:
             new_l_arr = l_arr.astype(np.uint8)
             
         new_l_channel = Image.fromarray(new_l_arr)
+        self.current = Image.merge('LA', (new_l_channel, a_channel))
+    
+    def normalize_luminance(self, target_luminance):
+        """
+        Adjust the mean luminance of the image to match a target value.
+        Must be in greyscale (LA mode) before calling this.
+        
+        Args:
+            target_luminance (float): Target mean luminance value (0-255)
+        """
+        # Ensure image is in LA mode
+        if self.current.mode != 'LA':
+            raise ValueError("Image must be in greyscale (LA) mode before normalizing luminance")
+        
+        l_channel, a_channel = self.current.split()
+        l_arr = np.array(l_channel, dtype=np.float32)
+        
+        # Create mask from alpha channel
+        mask = np.array(a_channel) > 0
+        masked_pixels = l_arr[mask]
+        
+        if masked_pixels.size == 0:
+            return  # No pixels to process
+        
+        # Calculate current mean
+        current_mean = masked_pixels.mean()
+        
+        # Shift luminance to match target
+        shift = target_luminance - current_mean
+        new_l_arr = l_arr + shift
+        new_l_arr = np.clip(new_l_arr, 0, 255).astype(np.uint8)
+        
+        new_l_channel = Image.fromarray(new_l_arr)
+        self.current = Image.merge('LA', (new_l_channel, a_channel))
+    
+    def apply_histogram_equalization(self, method='standard', clip_limit=2.0, tile_size=8):
+        """
+        Apply histogram equalization to enhance contrast.
+        Must be in greyscale (LA mode) before calling this.
+        
+        Args:
+            method (str): 'standard' or 'clahe'
+            clip_limit (float): Clip limit for CLAHE (default: 2.0)
+            tile_size (int): Tile grid size for CLAHE (default: 8)
+        """
+        # Ensure image is in LA mode
+        if self.current.mode != 'LA':
+            raise ValueError("Image must be in greyscale (LA) mode before applying histogram equalization")
+        
+        l_channel, a_channel = self.current.split()
+        l_arr = np.array(l_channel, dtype=np.uint8)
+        
+        if method == 'standard':
+            # Standard histogram equalization
+            equalized = cv2.equalizeHist(l_arr)
+        elif method == 'clahe':
+            # CLAHE (Contrast Limited Adaptive Histogram Equalization)
+            clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(tile_size, tile_size))
+            equalized = clahe.apply(l_arr)
+        else:
+            raise ValueError(f"Unknown histogram equalization method: {method}")
+        
+        new_l_channel = Image.fromarray(equalized)
         self.current = Image.merge('LA', (new_l_channel, a_channel))
     
     def apply_frequency_filter(self, filter_type, cutoff_low, cutoff_high=None):
@@ -243,6 +308,9 @@ class FaceMaskProcessorGUI:
         self.root.resizable(True, True)
         self.root.minsize(900, 750)
         
+        # Config file for persistent settings
+        self.config_file = os.path.join(os.path.dirname(__file__), 'face_mask_processor_config.json')
+        
         # Application state
         self.source_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
@@ -258,6 +326,15 @@ class FaceMaskProcessorGUI:
         
         self.enable_greyscale = tk.BooleanVar(value=True)
         self.enable_contrast = tk.BooleanVar(value=True)
+        
+        self.enable_luminance = tk.BooleanVar(value=False)
+        self.luminance_mode = tk.StringVar(value="auto")
+        self.target_luminance = tk.StringVar(value="128")
+        
+        self.enable_histogram = tk.BooleanVar(value=False)
+        self.histogram_method = tk.StringVar(value="clahe")
+        self.clahe_clip_limit = tk.StringVar(value="2.0")
+        self.clahe_tile_size = tk.StringVar(value="8")
         
         self.enable_frequency = tk.BooleanVar(value=False)
         self.frequency_type = tk.StringVar(value="lowpass")
@@ -279,12 +356,35 @@ class FaceMaskProcessorGUI:
         # Build GUI
         self.create_widgets()
         
+        # Load saved settings
+        self.load_settings()
+        
         # Set up callbacks for checkbox state changes
         self.enable_resize.trace('w', self.on_checkbox_change)
         self.enable_greyscale.trace('w', self.on_checkbox_change)
         self.enable_contrast.trace('w', self.on_checkbox_change)
+        self.enable_luminance.trace('w', self.on_checkbox_change)
+        self.enable_histogram.trace('w', self.on_checkbox_change)
         self.enable_frequency.trace('w', self.on_checkbox_change)
         self.enable_mask.trace('w', self.on_checkbox_change)
+        
+        # Set up callbacks for text field changes (StringVars)
+        self.resize_width.trace('w', lambda *args: self.save_settings())
+        self.resize_height.trace('w', lambda *args: self.save_settings())
+        self.luminance_mode.trace('w', lambda *args: self.save_settings())
+        self.target_luminance.trace('w', lambda *args: self.save_settings())
+        self.histogram_method.trace('w', lambda *args: self.save_settings())
+        self.clahe_clip_limit.trace('w', lambda *args: self.save_settings())
+        self.clahe_tile_size.trace('w', lambda *args: self.save_settings())
+        self.frequency_type.trace('w', lambda *args: self.save_settings())
+        self.cutoff_low.trace('w', lambda *args: self.save_settings())
+        self.cutoff_high.trace('w', lambda *args: self.save_settings())
+        self.mask_width.trace('w', lambda *args: self.save_settings())
+        self.mask_height.trace('w', lambda *args: self.save_settings())
+        self.blur_radius.trace('w', lambda *args: self.save_settings())
+        
+        # Save settings when the window is closed
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
         
     def create_widgets(self):
         """Create all GUI widgets."""
@@ -396,66 +496,126 @@ class FaceMaskProcessorGUI:
         ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=9, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 4: Spatial Frequency Filter
-        self.frequency_check = ttk.Checkbutton(options_frame, text="Apply Frequency Filter", 
-                                              variable=self.enable_frequency, 
-                                              command=self.update_frequency_state)
-        self.frequency_check.grid(row=10, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        # Option 4: Luminance Normalization
+        self.luminance_check = ttk.Checkbutton(options_frame, text="Normalize Luminance", 
+                                              variable=self.enable_luminance,
+                                              command=self.update_luminance_state)
+        self.luminance_check.grid(row=10, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
-        ttk.Label(options_frame, text="  Filter Type:").grid(row=11, column=0, sticky=tk.W, padx=(20, 0))
-        self.frequency_type_combo = ttk.Combobox(options_frame, textvariable=self.frequency_type, 
-                                                 width=12, state='readonly')
-        self.frequency_type_combo['values'] = ('lowpass', 'highpass', 'bandpass')
-        self.frequency_type_combo.grid(row=11, column=1, sticky=tk.W, pady=2)
-        self.frequency_type_combo.bind('<<ComboboxSelected>>', self.on_frequency_type_change)
+        ttk.Label(options_frame, text="  Mode:").grid(row=11, column=0, sticky=tk.W, padx=(20, 0))
+        self.luminance_mode_frame = ttk.Frame(options_frame)
+        self.luminance_mode_frame.grid(row=11, column=1, columnspan=2, sticky=tk.W, pady=2)
+        self.luminance_auto_radio = ttk.Radiobutton(self.luminance_mode_frame, text="Auto (mean)", 
+                                                     variable=self.luminance_mode, value="auto",
+                                                     command=self.update_luminance_state)
+        self.luminance_auto_radio.pack(side=tk.LEFT)
+        self.luminance_manual_radio = ttk.Radiobutton(self.luminance_mode_frame, text="Manual", 
+                                                       variable=self.luminance_mode, value="manual",
+                                                       command=self.update_luminance_state)
+        self.luminance_manual_radio.pack(side=tk.LEFT, padx=(10, 0))
         
-        ttk.Label(options_frame, text="  Low Cutoff:").grid(row=12, column=0, sticky=tk.W, padx=(20, 0))
-        self.cutoff_low_entry = ttk.Entry(options_frame, textvariable=self.cutoff_low, width=10)
-        self.cutoff_low_entry.grid(row=12, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="cycles/img").grid(row=12, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  Target:").grid(row=12, column=0, sticky=tk.W, padx=(20, 0))
+        self.luminance_entry = ttk.Entry(options_frame, textvariable=self.target_luminance, width=10)
+        self.luminance_entry.grid(row=12, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="(0-255)").grid(row=12, column=2, sticky=tk.W)
         
-        ttk.Label(options_frame, text="  High Cutoff:").grid(row=13, column=0, sticky=tk.W, padx=(20, 0))
-        self.cutoff_high_entry = ttk.Entry(options_frame, textvariable=self.cutoff_high, width=10)
-        self.cutoff_high_entry.grid(row=13, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="cycles/img").grid(row=13, column=2, sticky=tk.W)
-        
-        ttk.Label(options_frame, text="  (Requires greyscale mode)", 
-                 font=('TkDefaultFont', 8, 'italic')).grid(row=14, column=0, columnspan=3, 
+        ttk.Label(options_frame, text="  (Matches mean luminance across images)", 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=13, column=0, columnspan=3, 
                                                            sticky=tk.W, padx=(20, 0))
         
-        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=15, column=0, columnspan=3, 
+        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=14, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 5: Oval Mask
-        self.mask_check = ttk.Checkbutton(options_frame, text="Apply Oval Mask", 
-                                         variable=self.enable_mask, command=self.update_mask_state)
-        self.mask_check.grid(row=16, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        # Option 5: Histogram Equalization
+        self.histogram_check = ttk.Checkbutton(options_frame, text="Histogram Equalization", 
+                                              variable=self.enable_histogram,
+                                              command=self.update_histogram_state)
+        self.histogram_check.grid(row=15, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
-        ttk.Label(options_frame, text="  Mask Width:").grid(row=17, column=0, sticky=tk.W, padx=(20, 0))
-        self.mask_width_entry = ttk.Entry(options_frame, textvariable=self.mask_width, width=10)
-        self.mask_width_entry.grid(row=17, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=17, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  Method:").grid(row=16, column=0, sticky=tk.W, padx=(20, 0))
+        self.histogram_method_combo = ttk.Combobox(options_frame, textvariable=self.histogram_method, 
+                                                   width=12, state='readonly')
+        self.histogram_method_combo['values'] = ('standard', 'clahe')
+        self.histogram_method_combo.grid(row=16, column=1, sticky=tk.W, pady=2)
+        self.histogram_method_combo.bind('<<ComboboxSelected>>', self.on_histogram_method_change)
         
-        ttk.Label(options_frame, text="  Mask Height:").grid(row=18, column=0, sticky=tk.W, padx=(20, 0))
-        self.mask_height_entry = ttk.Entry(options_frame, textvariable=self.mask_height, width=10)
-        self.mask_height_entry.grid(row=18, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=18, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  Clip Limit:").grid(row=17, column=0, sticky=tk.W, padx=(20, 0))
+        self.clahe_clip_entry = ttk.Entry(options_frame, textvariable=self.clahe_clip_limit, width=10)
+        self.clahe_clip_entry.grid(row=17, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="(CLAHE)").grid(row=17, column=2, sticky=tk.W)
         
-        ttk.Label(options_frame, text="  Blur Radius:").grid(row=19, column=0, sticky=tk.W, padx=(20, 0))
-        self.blur_entry = ttk.Entry(options_frame, textvariable=self.blur_radius, width=10)
-        self.blur_entry.grid(row=19, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=19, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  Tile Size:").grid(row=18, column=0, sticky=tk.W, padx=(20, 0))
+        self.clahe_tile_entry = ttk.Entry(options_frame, textvariable=self.clahe_tile_size, width=10)
+        self.clahe_tile_entry.grid(row=18, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="(CLAHE)").grid(row=18, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  (Alternative to contrast normalization)", 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=19, column=0, columnspan=3, 
+                                                           sticky=tk.W, padx=(20, 0))
         
         ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=20, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 6: CSV Output
+        # Option 6: Spatial Frequency Filter
+        self.frequency_check = ttk.Checkbutton(options_frame, text="Apply Frequency Filter", 
+                                              variable=self.enable_frequency, 
+                                              command=self.update_frequency_state)
+        self.frequency_check.grid(row=21, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        
+        ttk.Label(options_frame, text="  Filter Type:").grid(row=22, column=0, sticky=tk.W, padx=(20, 0))
+        self.frequency_type_combo = ttk.Combobox(options_frame, textvariable=self.frequency_type, 
+                                                 width=12, state='readonly')
+        self.frequency_type_combo['values'] = ('lowpass', 'highpass', 'bandpass')
+        self.frequency_type_combo.grid(row=22, column=1, sticky=tk.W, pady=2)
+        self.frequency_type_combo.bind('<<ComboboxSelected>>', self.on_frequency_type_change)
+        
+        ttk.Label(options_frame, text="  Low Cutoff:").grid(row=23, column=0, sticky=tk.W, padx=(20, 0))
+        self.cutoff_low_entry = ttk.Entry(options_frame, textvariable=self.cutoff_low, width=10)
+        self.cutoff_low_entry.grid(row=23, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="cycles/img").grid(row=23, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  High Cutoff:").grid(row=24, column=0, sticky=tk.W, padx=(20, 0))
+        self.cutoff_high_entry = ttk.Entry(options_frame, textvariable=self.cutoff_high, width=10)
+        self.cutoff_high_entry.grid(row=24, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="cycles/img").grid(row=24, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  (Requires greyscale mode)", 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=25, column=0, columnspan=3, 
+                                                           sticky=tk.W, padx=(20, 0))
+        
+        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=26, column=0, columnspan=3, 
+                                                                sticky=tk.EW, pady=10)
+        
+        # Option 7: Oval Mask
+        self.mask_check = ttk.Checkbutton(options_frame, text="Apply Oval Mask", 
+                                         variable=self.enable_mask, command=self.update_mask_state)
+        self.mask_check.grid(row=27, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        
+        ttk.Label(options_frame, text="  Mask Width:").grid(row=28, column=0, sticky=tk.W, padx=(20, 0))
+        self.mask_width_entry = ttk.Entry(options_frame, textvariable=self.mask_width, width=10)
+        self.mask_width_entry.grid(row=28, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=28, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  Mask Height:").grid(row=29, column=0, sticky=tk.W, padx=(20, 0))
+        self.mask_height_entry = ttk.Entry(options_frame, textvariable=self.mask_height, width=10)
+        self.mask_height_entry.grid(row=29, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=29, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  Blur Radius:").grid(row=30, column=0, sticky=tk.W, padx=(20, 0))
+        self.blur_entry = ttk.Entry(options_frame, textvariable=self.blur_radius, width=10)
+        self.blur_entry.grid(row=30, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=30, column=2, sticky=tk.W)
+        
+        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=31, column=0, columnspan=3, 
+                                                                sticky=tk.EW, pady=10)
+        
+        # Option 8: CSV Output
         self.csv_check = ttk.Checkbutton(options_frame, text="Output Luminance & Contrast CSV", 
                                         variable=self.enable_csv)
-        self.csv_check.grid(row=21, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        self.csv_check.grid(row=32, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
         ttk.Label(options_frame, text="  (Saves face_stats.csv in output directory)", 
-                 font=('TkDefaultFont', 8, 'italic')).grid(row=22, column=0, columnspan=3, 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=33, column=0, columnspan=3, 
                                                            sticky=tk.W, padx=(20, 0))
         
         # Action buttons frame
@@ -480,6 +640,8 @@ class FaceMaskProcessorGUI:
         # Initialize control states
         self.update_resize_state()
         self.update_mask_state()
+        self.update_luminance_state()
+        self.update_histogram_state()
         self.update_frequency_state()
         
     def browse_source(self):
@@ -611,6 +773,119 @@ class FaceMaskProcessorGUI:
         self.prev_button.config(state=tk.NORMAL if self.current_image_index > 0 else tk.DISABLED)
         self.next_button.config(state=tk.NORMAL if self.current_image_index < len(self.image_files) - 1 
                                else tk.DISABLED)
+    
+    def save_settings(self):
+        """Save current settings to config file."""
+        settings = {
+            'source_dir': self.source_dir.get(),
+            'output_dir': self.output_dir.get(),
+            'enable_resize': self.enable_resize.get(),
+            'resize_width': self.resize_width.get(),
+            'resize_height': self.resize_height.get(),
+            'enable_greyscale': self.enable_greyscale.get(),
+            'enable_contrast': self.enable_contrast.get(),
+            'enable_luminance': self.enable_luminance.get(),
+            'luminance_mode': self.luminance_mode.get(),
+            'target_luminance': self.target_luminance.get(),
+            'enable_histogram': self.enable_histogram.get(),
+            'histogram_method': self.histogram_method.get(),
+            'clahe_clip_limit': self.clahe_clip_limit.get(),
+            'clahe_tile_size': self.clahe_tile_size.get(),
+            'enable_frequency': self.enable_frequency.get(),
+            'frequency_type': self.frequency_type.get(),
+            'cutoff_low': self.cutoff_low.get(),
+            'cutoff_high': self.cutoff_high.get(),
+            'enable_mask': self.enable_mask.get(),
+            'mask_width': self.mask_width.get(),
+            'mask_height': self.mask_height.get(),
+            'blur_radius': self.blur_radius.get(),
+            'enable_csv': self.enable_csv.get()
+        }
+        
+        try:
+            with open(self.config_file, 'w') as f:
+                json.dump(settings, f, indent=2)
+        except Exception as e:
+            # Silently fail if we can't save settings
+            print(f"Could not save settings: {e}")
+    
+    def load_settings(self):
+        """Load settings from config file if it exists."""
+        if not os.path.exists(self.config_file):
+            return
+        
+        try:
+            with open(self.config_file, 'r') as f:
+                settings = json.load(f)
+            
+            # Restore directory paths
+            if 'source_dir' in settings:
+                self.source_dir.set(settings['source_dir'])
+            if 'output_dir' in settings:
+                self.output_dir.set(settings['output_dir'])
+            
+            # Restore processing options
+            if 'enable_resize' in settings:
+                self.enable_resize.set(settings['enable_resize'])
+            if 'resize_width' in settings:
+                self.resize_width.set(settings['resize_width'])
+            if 'resize_height' in settings:
+                self.resize_height.set(settings['resize_height'])
+            
+            if 'enable_greyscale' in settings:
+                self.enable_greyscale.set(settings['enable_greyscale'])
+            if 'enable_contrast' in settings:
+                self.enable_contrast.set(settings['enable_contrast'])
+            
+            if 'enable_luminance' in settings:
+                self.enable_luminance.set(settings['enable_luminance'])
+            if 'luminance_mode' in settings:
+                self.luminance_mode.set(settings['luminance_mode'])
+            if 'target_luminance' in settings:
+                self.target_luminance.set(settings['target_luminance'])
+            
+            if 'enable_histogram' in settings:
+                self.enable_histogram.set(settings['enable_histogram'])
+            if 'histogram_method' in settings:
+                self.histogram_method.set(settings['histogram_method'])
+            if 'clahe_clip_limit' in settings:
+                self.clahe_clip_limit.set(settings['clahe_clip_limit'])
+            if 'clahe_tile_size' in settings:
+                self.clahe_tile_size.set(settings['clahe_tile_size'])
+            
+            if 'enable_frequency' in settings:
+                self.enable_frequency.set(settings['enable_frequency'])
+            if 'frequency_type' in settings:
+                self.frequency_type.set(settings['frequency_type'])
+            if 'cutoff_low' in settings:
+                self.cutoff_low.set(settings['cutoff_low'])
+            if 'cutoff_high' in settings:
+                self.cutoff_high.set(settings['cutoff_high'])
+            
+            if 'enable_mask' in settings:
+                self.enable_mask.set(settings['enable_mask'])
+            if 'mask_width' in settings:
+                self.mask_width.set(settings['mask_width'])
+            if 'mask_height' in settings:
+                self.mask_height.set(settings['mask_height'])
+            if 'blur_radius' in settings:
+                self.blur_radius.set(settings['blur_radius'])
+            
+            if 'enable_csv' in settings:
+                self.enable_csv.set(settings['enable_csv'])
+            
+            # Load images if source directory exists
+            if self.source_dir.get() and os.path.exists(self.source_dir.get()):
+                self.load_images_from_directory(self.source_dir.get())
+                
+        except Exception as e:
+            # Silently fail if we can't load settings
+            print(f"Could not load settings: {e}")
+    
+    def on_closing(self):
+        """Called when the window is being closed."""
+        self.save_settings()
+        self.root.destroy()
         
     def update_resize_state(self):
         """Enable/disable resize input fields based on checkbox state."""
@@ -630,6 +905,44 @@ class FaceMaskProcessorGUI:
         self.mask_height_entry.config(state=state)
         self.blur_entry.config(state=state)
     
+    def update_luminance_state(self):
+        """Enable/disable luminance normalization fields based on checkbox state."""
+        enabled = self.enable_luminance.get()
+        radio_state = tk.NORMAL if enabled else tk.DISABLED
+        self.luminance_auto_radio.config(state=radio_state)
+        self.luminance_manual_radio.config(state=radio_state)
+        
+        # Manual entry only enabled if manual mode is selected and checkbox is enabled
+        if enabled and self.luminance_mode.get() == 'manual':
+            self.luminance_entry.config(state=tk.NORMAL)
+        else:
+            self.luminance_entry.config(state=tk.DISABLED)
+    
+    def update_histogram_state(self):
+        """Enable/disable histogram equalization fields based on checkbox state."""
+        enabled = self.enable_histogram.get()
+        self.histogram_method_combo.config(state='readonly' if enabled else tk.DISABLED)
+        
+        # CLAHE parameters only enabled for CLAHE method
+        if enabled and self.histogram_method.get() == 'clahe':
+            self.clahe_clip_entry.config(state=tk.NORMAL)
+            self.clahe_tile_entry.config(state=tk.NORMAL)
+        else:
+            self.clahe_clip_entry.config(state=tk.DISABLED)
+            self.clahe_tile_entry.config(state=tk.DISABLED)
+        
+        # Warn if both contrast and histogram are enabled
+        if enabled and self.enable_contrast.get():
+            self.enable_contrast.set(False)
+            messagebox.showinfo("Info", "Contrast Normalization has been disabled.\n\n"
+                              "Histogram Equalization and Contrast Normalization are alternative methods "
+                              "and should not be used together.")
+    
+    def on_histogram_method_change(self, event=None):
+        """Called when histogram method changes."""
+        self.update_histogram_state()
+        self.save_settings()
+    
     def update_frequency_state(self):
         """Enable/disable frequency filter input fields based on checkbox state."""
         state = tk.NORMAL if self.enable_frequency.get() else tk.DISABLED
@@ -644,11 +957,12 @@ class FaceMaskProcessorGUI:
     def on_frequency_type_change(self, event=None):
         """Called when frequency filter type changes."""
         self.update_frequency_state()
+        self.save_settings()
         
     def on_checkbox_change(self, *args):
         """Called when any checkbox state changes."""
-        # This can be used for additional logic if needed
-        pass
+        # Save settings whenever any setting changes
+        self.save_settings()
     
     def get_timestamp_str(self):
         """Get current timestamp as formatted string."""
@@ -700,6 +1014,27 @@ class FaceMaskProcessorGUI:
                         return False, "High cutoff must be greater than low cutoff for bandpass filter."
             except ValueError:
                 return False, "Frequency cutoff values must be valid numbers."
+        
+        # Validate luminance normalization
+        if self.enable_luminance.get() and self.luminance_mode.get() == 'manual':
+            try:
+                lum = float(self.target_luminance.get())
+                if lum < 0 or lum > 255:
+                    return False, "Target luminance must be between 0 and 255."
+            except ValueError:
+                return False, "Target luminance must be a valid number."
+        
+        # Validate histogram equalization parameters
+        if self.enable_histogram.get() and self.histogram_method.get() == 'clahe':
+            try:
+                clip = float(self.clahe_clip_limit.get())
+                tile = int(self.clahe_tile_size.get())
+                if clip <= 0:
+                    return False, "CLAHE clip limit must be positive."
+                if tile <= 0:
+                    return False, "CLAHE tile size must be positive."
+            except ValueError:
+                return False, "CLAHE parameters must be valid numbers."
                 
         return True, ""
         
@@ -734,13 +1069,36 @@ class FaceMaskProcessorGUI:
             if self.enable_greyscale.get():
                 processor.apply_greyscale()
             
-            # Contrast normalization requires greyscale - apply dummy target for preview
+            # Contrast normalization OR histogram equalization (not both)
             if self.enable_contrast.get():
                 if processor.get_current().mode != 'LA':
                     messagebox.showwarning("Warning", "Contrast normalization requires greyscale. Enable 'Convert to Greyscale' first.")
                 else:
                     # Use a default target contrast for preview (will be calculated properly in batch)
                     processor.normalize_contrast(target_contrast=30.0)
+            elif self.enable_histogram.get():
+                if processor.get_current().mode != 'LA':
+                    messagebox.showwarning("Warning", "Histogram equalization requires greyscale. Enable 'Convert to Greyscale' first.")
+                else:
+                    method = self.histogram_method.get()
+                    if method == 'clahe':
+                        clip = float(self.clahe_clip_limit.get())
+                        tile = int(self.clahe_tile_size.get())
+                        processor.apply_histogram_equalization(method=method, clip_limit=clip, tile_size=tile)
+                    else:
+                        processor.apply_histogram_equalization(method=method)
+            
+            # Luminance normalization
+            if self.enable_luminance.get():
+                if processor.get_current().mode != 'LA':
+                    messagebox.showwarning("Warning", "Luminance normalization requires greyscale. Enable 'Convert to Greyscale' first.")
+                else:
+                    # Use default target for preview
+                    if self.luminance_mode.get() == 'manual':
+                        target_lum = float(self.target_luminance.get())
+                    else:
+                        target_lum = 128.0  # Default for preview
+                    processor.normalize_luminance(target_lum)
             
             # Frequency filter requires greyscale
             if self.enable_frequency.get():
@@ -800,6 +1158,10 @@ class FaceMaskProcessorGUI:
             filters.append("Greyscale")
         if self.enable_contrast.get():
             filters.append("Contrast Normalization")
+        if self.enable_histogram.get():
+            filters.append(f"Histogram Equalization ({self.histogram_method.get()})")
+        if self.enable_luminance.get():
+            filters.append("Luminance Normalization")
         if self.enable_frequency.get():
             filters.append(f"Frequency Filter ({self.frequency_type.get()})")
         if self.enable_mask.get():
@@ -845,6 +1207,14 @@ class FaceMaskProcessorGUI:
             target_contrast = None
             if self.enable_contrast.get():
                 target_contrast = self._calculate_target_contrast(source_dir)
+            
+            # Calculate target luminance if luminance normalization is enabled (auto mode)
+            target_luminance = None
+            if self.enable_luminance.get():
+                if self.luminance_mode.get() == 'auto':
+                    target_luminance = self._calculate_target_luminance(source_dir)
+                else:
+                    target_luminance = float(self.target_luminance.get())
                 
             # Prepare CSV data
             csv_data = []
@@ -872,8 +1242,21 @@ class FaceMaskProcessorGUI:
                 if self.enable_greyscale.get():
                     processor.apply_greyscale()
                 
+                # Contrast normalization OR histogram equalization (mutually exclusive)
                 if self.enable_contrast.get() and target_contrast is not None:
                     processor.normalize_contrast(target_contrast)
+                elif self.enable_histogram.get():
+                    method = self.histogram_method.get()
+                    if method == 'clahe':
+                        clip = float(self.clahe_clip_limit.get())
+                        tile = int(self.clahe_tile_size.get())
+                        processor.apply_histogram_equalization(method=method, clip_limit=clip, tile_size=tile)
+                    else:
+                        processor.apply_histogram_equalization(method=method)
+                
+                # Luminance normalization
+                if self.enable_luminance.get() and target_luminance is not None:
+                    processor.normalize_luminance(target_luminance)
                 
                 if self.enable_frequency.get():
                     cutoff_l = float(self.cutoff_low.get())
@@ -949,6 +1332,44 @@ class FaceMaskProcessorGUI:
                 continue
                 
         return sum(contrasts) / len(contrasts) if contrasts else 50.0
+    
+    def _calculate_target_luminance(self, source_dir):
+        """
+        Calculate the mean luminance across all images.
+        
+        Args:
+            source_dir (str): Source directory path
+            
+        Returns:
+            float: Mean luminance value
+        """
+        luminances = []
+        
+        for filename in self.image_files:
+            filepath = os.path.join(source_dir, filename)
+            try:
+                # Apply resize if enabled, before calculating luminance
+                img = Image.open(filepath).convert('RGBA')
+                
+                if self.enable_resize.get():
+                    width = int(self.resize_width.get())
+                    height = int(self.resize_height.get())
+                    img = img.resize((width, height), Image.Resampling.LANCZOS)
+                    
+                img = img.convert('LA')
+                l_channel, a_channel = img.split()
+                
+                # Create mask from alpha channel
+                mask = Image.eval(a_channel, lambda a: 255 if a > 0 else 0)
+                stat = ImageStat.Stat(l_channel, mask=mask)
+                
+                if stat.count[0] > 0:
+                    luminances.append(stat.mean[0])
+                    
+            except Exception:
+                continue
+                
+        return sum(luminances) / len(luminances) if luminances else 128.0
         
     def _show_progress_bar(self):
         """Show the progress bar."""
