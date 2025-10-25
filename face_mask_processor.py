@@ -14,8 +14,10 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageDraw, ImageFilter, ImageStat, ImageTk
 import numpy as np
+from numpy.fft import fft2, ifft2, fftshift, ifftshift
 from pathlib import Path
 import threading
+from datetime import datetime
 
 
 class ImageProcessor:
@@ -45,18 +47,20 @@ class ImageProcessor:
         
     def apply_greyscale(self):
         """Convert the current image to greyscale (LA mode)."""
-        self.current = self.current.convert('LA')
-        
-    def adjust_contrast(self, target_contrast):
+        if self.current.mode != 'LA':
+            self.current = self.current.convert('LA')
+    
+    def normalize_contrast(self, target_contrast):
         """
         Adjust the contrast of the image to match a target RMS contrast.
+        Must be in greyscale (LA mode) before calling this.
         
         Args:
             target_contrast (float): Target RMS contrast value
         """
         # Ensure image is in LA mode
         if self.current.mode != 'LA':
-            self.current = self.current.convert('LA')
+            raise ValueError("Image must be in greyscale (LA) mode before normalizing contrast")
             
         l_channel, a_channel = self.current.split()
         l_arr = np.array(l_channel, dtype=np.float32)
@@ -194,6 +198,7 @@ class FaceMaskProcessorGUI:
         self.resize_height = tk.StringVar(value="439")
         
         self.enable_greyscale = tk.BooleanVar(value=True)
+        self.enable_contrast = tk.BooleanVar(value=True)
         
         self.enable_mask = tk.BooleanVar(value=True)
         self.mask_width = tk.StringVar(value="200")
@@ -202,12 +207,18 @@ class FaceMaskProcessorGUI:
         
         self.enable_csv = tk.BooleanVar(value=True)
         
+        # Track view state
+        self.is_preview_mode = False
+        self.last_load_time = None
+        self.last_preview_time = None
+        
         # Build GUI
         self.create_widgets()
         
         # Set up callbacks for checkbox state changes
         self.enable_resize.trace('w', self.on_checkbox_change)
         self.enable_greyscale.trace('w', self.on_checkbox_change)
+        self.enable_contrast.trace('w', self.on_checkbox_change)
         self.enable_mask.trace('w', self.on_checkbox_change)
         
     def create_widgets(self):
@@ -274,48 +285,60 @@ class FaceMaskProcessorGUI:
         ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=3, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 2: Greyscale + Contrast
-        self.greyscale_check = ttk.Checkbutton(options_frame, text="Greyscale + Contrast Match", 
+        # Option 2: Greyscale
+        self.greyscale_check = ttk.Checkbutton(options_frame, text="Convert to Greyscale", 
                                               variable=self.enable_greyscale)
         self.greyscale_check.grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
-        ttk.Label(options_frame, text="  (Normalizes contrast across all images)", 
+        ttk.Label(options_frame, text="  (Converts image to luminance/alpha)", 
                  font=('TkDefaultFont', 8, 'italic')).grid(row=5, column=0, columnspan=3, 
                                                            sticky=tk.W, padx=(20, 0))
         
         ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=6, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 3: Oval Mask
-        self.mask_check = ttk.Checkbutton(options_frame, text="Apply Oval Mask", 
-                                         variable=self.enable_mask, command=self.update_mask_state)
-        self.mask_check.grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        # Option 3: Contrast Normalization
+        self.contrast_check = ttk.Checkbutton(options_frame, text="Normalize Contrast", 
+                                             variable=self.enable_contrast)
+        self.contrast_check.grid(row=7, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
-        ttk.Label(options_frame, text="  Mask Width:").grid(row=8, column=0, sticky=tk.W, padx=(20, 0))
-        self.mask_width_entry = ttk.Entry(options_frame, textvariable=self.mask_width, width=10)
-        self.mask_width_entry.grid(row=8, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=8, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  (Matches RMS contrast across all images)", 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=8, column=0, columnspan=3, 
+                                                           sticky=tk.W, padx=(20, 0))
         
-        ttk.Label(options_frame, text="  Mask Height:").grid(row=9, column=0, sticky=tk.W, padx=(20, 0))
-        self.mask_height_entry = ttk.Entry(options_frame, textvariable=self.mask_height, width=10)
-        self.mask_height_entry.grid(row=9, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=9, column=2, sticky=tk.W)
-        
-        ttk.Label(options_frame, text="  Blur Radius:").grid(row=10, column=0, sticky=tk.W, padx=(20, 0))
-        self.blur_entry = ttk.Entry(options_frame, textvariable=self.blur_radius, width=10)
-        self.blur_entry.grid(row=10, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=10, column=2, sticky=tk.W)
-        
-        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=11, column=0, columnspan=3, 
+        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=9, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 4: CSV Output
+        # Option 4: Oval Mask
+        self.mask_check = ttk.Checkbutton(options_frame, text="Apply Oval Mask", 
+                                         variable=self.enable_mask, command=self.update_mask_state)
+        self.mask_check.grid(row=10, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        
+        ttk.Label(options_frame, text="  Mask Width:").grid(row=11, column=0, sticky=tk.W, padx=(20, 0))
+        self.mask_width_entry = ttk.Entry(options_frame, textvariable=self.mask_width, width=10)
+        self.mask_width_entry.grid(row=11, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=11, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  Mask Height:").grid(row=12, column=0, sticky=tk.W, padx=(20, 0))
+        self.mask_height_entry = ttk.Entry(options_frame, textvariable=self.mask_height, width=10)
+        self.mask_height_entry.grid(row=12, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=12, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  Blur Radius:").grid(row=13, column=0, sticky=tk.W, padx=(20, 0))
+        self.blur_entry = ttk.Entry(options_frame, textvariable=self.blur_radius, width=10)
+        self.blur_entry.grid(row=13, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=13, column=2, sticky=tk.W)
+        
+        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=14, column=0, columnspan=3, 
+                                                                sticky=tk.EW, pady=10)
+        
+        # Option 5: CSV Output
         self.csv_check = ttk.Checkbutton(options_frame, text="Output Luminance & Contrast CSV", 
                                         variable=self.enable_csv)
-        self.csv_check.grid(row=12, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        self.csv_check.grid(row=15, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
         ttk.Label(options_frame, text="  (Saves face_stats.csv in output directory)", 
-                 font=('TkDefaultFont', 8, 'italic')).grid(row=13, column=0, columnspan=3, 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=16, column=0, columnspan=3, 
                                                            sticky=tk.W, padx=(20, 0))
         
         # Action buttons frame
@@ -398,9 +421,14 @@ class FaceMaskProcessorGUI:
             # Scale image to fit canvas while maintaining aspect ratio
             self.update_canvas_image(img)
             
+            # Update timestamp and mode
+            self.is_preview_mode = False
+            self.last_load_time = self.get_timestamp_str()
+            
             # Update info label
             info_text = f"{filename} ({self.current_image_index + 1} of {len(self.image_files)})\n"
-            info_text += f"Original: {img.size[0]} × {img.size[1]} px"
+            info_text += f"Original: {img.size[0]} × {img.size[1]} px\n"
+            info_text += f"Loaded: {self.last_load_time}"
             self.image_info_label.config(text=info_text)
             
         except Exception as e:
@@ -484,6 +512,10 @@ class FaceMaskProcessorGUI:
         """Called when any checkbox state changes."""
         # This can be used for additional logic if needed
         pass
+    
+    def get_timestamp_str(self):
+        """Get current timestamp as formatted string."""
+        return datetime.now().strftime("%H:%M:%S")
         
     def validate_inputs(self):
         """
@@ -551,6 +583,14 @@ class FaceMaskProcessorGUI:
                 
             if self.enable_greyscale.get():
                 processor.apply_greyscale()
+            
+            # Contrast normalization requires greyscale - apply dummy target for preview
+            if self.enable_contrast.get():
+                if processor.get_current().mode != 'LA':
+                    messagebox.showwarning("Warning", "Contrast normalization requires greyscale. Enable 'Convert to Greyscale' first.")
+                else:
+                    # Use a default target contrast for preview (will be calculated properly in batch)
+                    processor.normalize_contrast(target_contrast=30.0)
                 
             if self.enable_mask.get():
                 mask_w = int(self.mask_width.get())
@@ -564,9 +604,14 @@ class FaceMaskProcessorGUI:
             # Update canvas
             self.update_canvas_image(preview)
             
+            # Update timestamp and mode
+            self.is_preview_mode = True
+            self.last_preview_time = self.get_timestamp_str()
+            
             # Update info label
             info_text = f"{filename} ({self.current_image_index + 1} of {len(self.image_files)})\n"
-            info_text += f"Preview: {preview.size[0]} × {preview.size[1]} px"
+            info_text += f"Preview: {preview.size[0]} × {preview.size[1]} px\n"
+            info_text += f"Generated: {self.last_preview_time}"
             self.image_info_label.config(text=info_text)
             
             self.status_label.config(text="Status: Preview updated")
@@ -593,7 +638,9 @@ class FaceMaskProcessorGUI:
         if self.enable_resize.get():
             filters.append("Resize")
         if self.enable_greyscale.get():
-            filters.append("Greyscale + Contrast")
+            filters.append("Greyscale")
+        if self.enable_contrast.get():
+            filters.append("Contrast Normalization")
         if self.enable_mask.get():
             filters.append("Oval Mask")
         if self.enable_csv.get():
@@ -633,9 +680,9 @@ class FaceMaskProcessorGUI:
             # Show progress bar
             self.root.after(0, self._show_progress_bar)
             
-            # Calculate target contrast if greyscale is enabled
+            # Calculate target contrast if contrast normalization is enabled
             target_contrast = None
-            if self.enable_greyscale.get():
+            if self.enable_contrast.get():
                 target_contrast = self._calculate_target_contrast(source_dir)
                 
             # Prepare CSV data
@@ -663,8 +710,9 @@ class FaceMaskProcessorGUI:
                     
                 if self.enable_greyscale.get():
                     processor.apply_greyscale()
-                    if target_contrast is not None:
-                        processor.adjust_contrast(target_contrast)
+                
+                if self.enable_contrast.get() and target_contrast is not None:
+                    processor.normalize_contrast(target_contrast)
                         
                 if self.enable_mask.get():
                     mask_w = int(self.mask_width.get())
