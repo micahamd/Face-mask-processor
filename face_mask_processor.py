@@ -84,6 +84,64 @@ class ImageProcessor:
             
         new_l_channel = Image.fromarray(new_l_arr)
         self.current = Image.merge('LA', (new_l_channel, a_channel))
+    
+    def apply_frequency_filter(self, filter_type, cutoff_low, cutoff_high=None):
+        """
+        Apply spatial frequency filtering to the image using FFT.
+        Must be in greyscale (LA mode) before calling this.
+        
+        Args:
+            filter_type (str): 'lowpass', 'highpass', or 'bandpass'
+            cutoff_low (float): Low frequency cutoff (cycles per image)
+            cutoff_high (float): High frequency cutoff for bandpass (cycles per image)
+        """
+        # Ensure image is in LA mode
+        if self.current.mode != 'LA':
+            raise ValueError("Image must be in greyscale (LA) mode before applying frequency filter")
+        
+        l_channel, a_channel = self.current.split()
+        l_arr = np.array(l_channel, dtype=np.float32)
+        
+        # Perform 2D FFT
+        f_transform = fft2(l_arr)
+        f_transform_shifted = fftshift(f_transform)
+        
+        # Create frequency filter mask
+        rows, cols = l_arr.shape
+        crow, ccol = rows // 2, cols // 2
+        
+        # Create coordinate grids
+        y, x = np.ogrid[-crow:rows-crow, -ccol:cols-ccol]
+        distance = np.sqrt(x*x + y*y)
+        
+        # Create filter based on type
+        if filter_type == 'lowpass':
+            # Low-pass: keep frequencies below cutoff
+            mask = (distance <= cutoff_low).astype(float)
+        elif filter_type == 'highpass':
+            # High-pass: keep frequencies above cutoff
+            mask = (distance >= cutoff_low).astype(float)
+        elif filter_type == 'bandpass':
+            # Band-pass: keep frequencies between low and high cutoffs
+            if cutoff_high is None:
+                raise ValueError("Band-pass filter requires both cutoff_low and cutoff_high")
+            mask = ((distance >= cutoff_low) & (distance <= cutoff_high)).astype(float)
+        else:
+            raise ValueError(f"Unknown filter type: {filter_type}")
+        
+        # Apply filter mask
+        f_transform_shifted_filtered = f_transform_shifted * mask
+        
+        # Inverse FFT
+        f_transform_filtered = ifftshift(f_transform_shifted_filtered)
+        img_filtered = np.real(ifft2(f_transform_filtered))
+        
+        # Clip and convert back to uint8
+        img_filtered = np.clip(img_filtered, 0, 255).astype(np.uint8)
+        
+        # Create new image with filtered luminance channel
+        new_l_channel = Image.fromarray(img_filtered)
+        self.current = Image.merge('LA', (new_l_channel, a_channel))
         
     def apply_oval_mask(self, mask_width, mask_height, blur_radius):
         """
@@ -181,8 +239,9 @@ class FaceMaskProcessorGUI:
         """
         self.root = root
         self.root.title("Face Mask Processor")
-        self.root.geometry("900x700")
-        self.root.resizable(False, False)
+        self.root.geometry("1000x850")
+        self.root.resizable(True, True)
+        self.root.minsize(900, 750)
         
         # Application state
         self.source_dir = tk.StringVar()
@@ -199,6 +258,11 @@ class FaceMaskProcessorGUI:
         
         self.enable_greyscale = tk.BooleanVar(value=True)
         self.enable_contrast = tk.BooleanVar(value=True)
+        
+        self.enable_frequency = tk.BooleanVar(value=False)
+        self.frequency_type = tk.StringVar(value="lowpass")
+        self.cutoff_low = tk.StringVar(value="30")
+        self.cutoff_high = tk.StringVar(value="60")
         
         self.enable_mask = tk.BooleanVar(value=True)
         self.mask_width = tk.StringVar(value="200")
@@ -219,6 +283,7 @@ class FaceMaskProcessorGUI:
         self.enable_resize.trace('w', self.on_checkbox_change)
         self.enable_greyscale.trace('w', self.on_checkbox_change)
         self.enable_contrast.trace('w', self.on_checkbox_change)
+        self.enable_frequency.trace('w', self.on_checkbox_change)
         self.enable_mask.trace('w', self.on_checkbox_change)
         
     def create_widgets(self):
@@ -245,7 +310,7 @@ class FaceMaskProcessorGUI:
         preview_frame.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 5))
         
         # Canvas for image display
-        self.canvas = tk.Canvas(preview_frame, width=300, height=400, bg='gray85', relief=tk.SUNKEN)
+        self.canvas = tk.Canvas(preview_frame, width=350, height=500, bg='gray85', relief=tk.SUNKEN)
         self.canvas.pack()
         
         # Image info label
@@ -260,9 +325,31 @@ class FaceMaskProcessorGUI:
         self.next_button = ttk.Button(nav_frame, text="Next >", command=self.next_image, state=tk.DISABLED)
         self.next_button.pack(side=tk.LEFT, padx=5)
         
-        # Right side - Processing options
-        options_frame = ttk.LabelFrame(content_frame, text="Processing Options", padding=10)
-        options_frame.grid(row=0, column=1, sticky=tk.NSEW)
+        # Right side - Processing options with scrollbar
+        options_container = ttk.LabelFrame(content_frame, text="Processing Options", padding=10)
+        options_container.grid(row=0, column=1, sticky=tk.NSEW)
+        
+        # Create canvas and scrollbar for options
+        options_canvas = tk.Canvas(options_container, highlightthickness=0)
+        options_scrollbar = ttk.Scrollbar(options_container, orient="vertical", command=options_canvas.yview)
+        options_canvas.configure(yscrollcommand=options_scrollbar.set)
+        
+        options_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        options_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        
+        # Create frame inside canvas for actual options
+        options_frame = ttk.Frame(options_canvas)
+        canvas_window = options_canvas.create_window((0, 0), window=options_frame, anchor=tk.NW)
+        
+        # Configure canvas scrolling
+        def configure_scroll_region(event):
+            options_canvas.configure(scrollregion=options_canvas.bbox("all"))
+        options_frame.bind("<Configure>", configure_scroll_region)
+        
+        # Bind mousewheel to scroll
+        def on_mousewheel(event):
+            options_canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+        options_canvas.bind_all("<MouseWheel>", on_mousewheel)
         
         content_frame.columnconfigure(0, weight=1)
         content_frame.columnconfigure(1, weight=0)
@@ -309,36 +396,66 @@ class FaceMaskProcessorGUI:
         ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=9, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 4: Oval Mask
-        self.mask_check = ttk.Checkbutton(options_frame, text="Apply Oval Mask", 
-                                         variable=self.enable_mask, command=self.update_mask_state)
-        self.mask_check.grid(row=10, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        # Option 4: Spatial Frequency Filter
+        self.frequency_check = ttk.Checkbutton(options_frame, text="Apply Frequency Filter", 
+                                              variable=self.enable_frequency, 
+                                              command=self.update_frequency_state)
+        self.frequency_check.grid(row=10, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
-        ttk.Label(options_frame, text="  Mask Width:").grid(row=11, column=0, sticky=tk.W, padx=(20, 0))
-        self.mask_width_entry = ttk.Entry(options_frame, textvariable=self.mask_width, width=10)
-        self.mask_width_entry.grid(row=11, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=11, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  Filter Type:").grid(row=11, column=0, sticky=tk.W, padx=(20, 0))
+        self.frequency_type_combo = ttk.Combobox(options_frame, textvariable=self.frequency_type, 
+                                                 width=12, state='readonly')
+        self.frequency_type_combo['values'] = ('lowpass', 'highpass', 'bandpass')
+        self.frequency_type_combo.grid(row=11, column=1, sticky=tk.W, pady=2)
+        self.frequency_type_combo.bind('<<ComboboxSelected>>', self.on_frequency_type_change)
         
-        ttk.Label(options_frame, text="  Mask Height:").grid(row=12, column=0, sticky=tk.W, padx=(20, 0))
-        self.mask_height_entry = ttk.Entry(options_frame, textvariable=self.mask_height, width=10)
-        self.mask_height_entry.grid(row=12, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=12, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  Low Cutoff:").grid(row=12, column=0, sticky=tk.W, padx=(20, 0))
+        self.cutoff_low_entry = ttk.Entry(options_frame, textvariable=self.cutoff_low, width=10)
+        self.cutoff_low_entry.grid(row=12, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="cycles/img").grid(row=12, column=2, sticky=tk.W)
         
-        ttk.Label(options_frame, text="  Blur Radius:").grid(row=13, column=0, sticky=tk.W, padx=(20, 0))
-        self.blur_entry = ttk.Entry(options_frame, textvariable=self.blur_radius, width=10)
-        self.blur_entry.grid(row=13, column=1, sticky=tk.W, pady=2)
-        ttk.Label(options_frame, text="px").grid(row=13, column=2, sticky=tk.W)
+        ttk.Label(options_frame, text="  High Cutoff:").grid(row=13, column=0, sticky=tk.W, padx=(20, 0))
+        self.cutoff_high_entry = ttk.Entry(options_frame, textvariable=self.cutoff_high, width=10)
+        self.cutoff_high_entry.grid(row=13, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="cycles/img").grid(row=13, column=2, sticky=tk.W)
         
-        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=14, column=0, columnspan=3, 
+        ttk.Label(options_frame, text="  (Requires greyscale mode)", 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=14, column=0, columnspan=3, 
+                                                           sticky=tk.W, padx=(20, 0))
+        
+        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=15, column=0, columnspan=3, 
                                                                 sticky=tk.EW, pady=10)
         
-        # Option 5: CSV Output
+        # Option 5: Oval Mask
+        self.mask_check = ttk.Checkbutton(options_frame, text="Apply Oval Mask", 
+                                         variable=self.enable_mask, command=self.update_mask_state)
+        self.mask_check.grid(row=16, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        
+        ttk.Label(options_frame, text="  Mask Width:").grid(row=17, column=0, sticky=tk.W, padx=(20, 0))
+        self.mask_width_entry = ttk.Entry(options_frame, textvariable=self.mask_width, width=10)
+        self.mask_width_entry.grid(row=17, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=17, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  Mask Height:").grid(row=18, column=0, sticky=tk.W, padx=(20, 0))
+        self.mask_height_entry = ttk.Entry(options_frame, textvariable=self.mask_height, width=10)
+        self.mask_height_entry.grid(row=18, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=18, column=2, sticky=tk.W)
+        
+        ttk.Label(options_frame, text="  Blur Radius:").grid(row=19, column=0, sticky=tk.W, padx=(20, 0))
+        self.blur_entry = ttk.Entry(options_frame, textvariable=self.blur_radius, width=10)
+        self.blur_entry.grid(row=19, column=1, sticky=tk.W, pady=2)
+        ttk.Label(options_frame, text="px").grid(row=19, column=2, sticky=tk.W)
+        
+        ttk.Separator(options_frame, orient=tk.HORIZONTAL).grid(row=20, column=0, columnspan=3, 
+                                                                sticky=tk.EW, pady=10)
+        
+        # Option 6: CSV Output
         self.csv_check = ttk.Checkbutton(options_frame, text="Output Luminance & Contrast CSV", 
                                         variable=self.enable_csv)
-        self.csv_check.grid(row=15, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
+        self.csv_check.grid(row=21, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
         
         ttk.Label(options_frame, text="  (Saves face_stats.csv in output directory)", 
-                 font=('TkDefaultFont', 8, 'italic')).grid(row=16, column=0, columnspan=3, 
+                 font=('TkDefaultFont', 8, 'italic')).grid(row=22, column=0, columnspan=3, 
                                                            sticky=tk.W, padx=(20, 0))
         
         # Action buttons frame
@@ -359,6 +476,11 @@ class FaceMaskProcessorGUI:
         
         # Progress bar (initially hidden)
         self.progress = ttk.Progressbar(self.root, mode='determinate')
+        
+        # Initialize control states
+        self.update_resize_state()
+        self.update_mask_state()
+        self.update_frequency_state()
         
     def browse_source(self):
         """Open dialog to select source directory."""
@@ -441,8 +563,8 @@ class FaceMaskProcessorGUI:
         Args:
             img (PIL.Image.Image): Image to display
         """
-        canvas_width = 300
-        canvas_height = 400
+        canvas_width = 350
+        canvas_height = 500
         
         # Calculate scaling to fit canvas
         img_ratio = img.size[0] / img.size[1]
@@ -507,6 +629,21 @@ class FaceMaskProcessorGUI:
         self.mask_width_entry.config(state=state)
         self.mask_height_entry.config(state=state)
         self.blur_entry.config(state=state)
+    
+    def update_frequency_state(self):
+        """Enable/disable frequency filter input fields based on checkbox state."""
+        state = tk.NORMAL if self.enable_frequency.get() else tk.DISABLED
+        self.frequency_type_combo.config(state='readonly' if self.enable_frequency.get() else tk.DISABLED)
+        self.cutoff_low_entry.config(state=state)
+        # High cutoff only enabled for bandpass
+        if self.enable_frequency.get() and self.frequency_type.get() == 'bandpass':
+            self.cutoff_high_entry.config(state=tk.NORMAL)
+        else:
+            self.cutoff_high_entry.config(state=tk.DISABLED)
+    
+    def on_frequency_type_change(self, event=None):
+        """Called when frequency filter type changes."""
+        self.update_frequency_state()
         
     def on_checkbox_change(self, *args):
         """Called when any checkbox state changes."""
@@ -550,6 +687,19 @@ class FaceMaskProcessorGUI:
                     return False, "Mask dimensions must be positive and blur radius non-negative."
             except ValueError:
                 return False, "Mask parameters must be valid integers."
+        
+        # Validate frequency filter parameters
+        if self.enable_frequency.get():
+            try:
+                cutoff_l = float(self.cutoff_low.get())
+                if cutoff_l <= 0:
+                    return False, "Frequency cutoffs must be positive."
+                if self.frequency_type.get() == 'bandpass':
+                    cutoff_h = float(self.cutoff_high.get())
+                    if cutoff_h <= cutoff_l:
+                        return False, "High cutoff must be greater than low cutoff for bandpass filter."
+            except ValueError:
+                return False, "Frequency cutoff values must be valid numbers."
                 
         return True, ""
         
@@ -591,6 +741,15 @@ class FaceMaskProcessorGUI:
                 else:
                     # Use a default target contrast for preview (will be calculated properly in batch)
                     processor.normalize_contrast(target_contrast=30.0)
+            
+            # Frequency filter requires greyscale
+            if self.enable_frequency.get():
+                if processor.get_current().mode != 'LA':
+                    messagebox.showwarning("Warning", "Frequency filter requires greyscale. Enable 'Convert to Greyscale' first.")
+                else:
+                    cutoff_l = float(self.cutoff_low.get())
+                    cutoff_h = float(self.cutoff_high.get()) if self.frequency_type.get() == 'bandpass' else None
+                    processor.apply_frequency_filter(self.frequency_type.get(), cutoff_l, cutoff_h)
                 
             if self.enable_mask.get():
                 mask_w = int(self.mask_width.get())
@@ -641,6 +800,8 @@ class FaceMaskProcessorGUI:
             filters.append("Greyscale")
         if self.enable_contrast.get():
             filters.append("Contrast Normalization")
+        if self.enable_frequency.get():
+            filters.append(f"Frequency Filter ({self.frequency_type.get()})")
         if self.enable_mask.get():
             filters.append("Oval Mask")
         if self.enable_csv.get():
@@ -713,6 +874,11 @@ class FaceMaskProcessorGUI:
                 
                 if self.enable_contrast.get() and target_contrast is not None:
                     processor.normalize_contrast(target_contrast)
+                
+                if self.enable_frequency.get():
+                    cutoff_l = float(self.cutoff_low.get())
+                    cutoff_h = float(self.cutoff_high.get()) if self.frequency_type.get() == 'bandpass' else None
+                    processor.apply_frequency_filter(self.frequency_type.get(), cutoff_l, cutoff_h)
                         
                 if self.enable_mask.get():
                     mask_w = int(self.mask_width.get())
